@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from cogs.music import PlayerControls, Track, TrackOrigin, YouTubeSource
+from cogs.music import ArtistResult, PlayerControls, Track, TrackOrigin, YouTubeSource
 from conftest import FakeMessage
 from test_music_autoplay_integration import IntegrationRepository, _automatic, _new_player
 
@@ -186,6 +186,106 @@ async def test_destroy_turns_artist_mode_off_and_keeps_name(fake_guild, fake_tex
     assert player.state.artist_history == set()
     assert player.state.autoplay_enabled == autoplay_enabled
     assert fake_guild.id not in cog.players
+
+
+PLAYED_SONG_KEYS = {"wda", "next level"}
+
+
+async def _clear_by_stop(player) -> None:
+    await player.activate_artist_mode("Gusttavo Lima")
+    player._artist_song_keys.update(PLAYED_SONG_KEYS)
+    await player.stop()
+
+
+async def _clear_by_activate(player) -> None:
+    player._artist_song_keys.update(PLAYED_SONG_KEYS)
+    await player.activate_artist_mode("Gusttavo Lima")
+
+
+async def _clear_by_deactivate(player) -> None:
+    await player.activate_artist_mode("Gusttavo Lima")
+    player._artist_song_keys.update(PLAYED_SONG_KEYS)
+    assert await player.deactivate_artist_mode() is True
+
+
+async def _clear_by_destroy(player) -> None:
+    await player.activate_artist_mode("Gusttavo Lima")
+    player._artist_song_keys.update(PLAYED_SONG_KEYS)
+    await player.destroy(None)
+
+
+async def _clear_by_history_reset(player) -> None:
+    from test_artist_fetch import ARTIST, FakeArtistProvider, _request
+
+    track = _artist("art1", ARTIST)
+    player.artist_provider = FakeArtistProvider(ArtistResult(track, history_reset=True))
+    player.state.artist_mode_enabled = True
+    player.state.artist_name = ARTIST
+    player.state.artist_history = {"art1", "art2"}
+    player._artist_song_keys.update(PLAYED_SONG_KEYS)
+    decision = await _request(player)
+    await player.recommendation_task
+    assert player._pending_automatic == (decision, track)
+    assert player.state.artist_history == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation",
+    [_clear_by_stop, _clear_by_activate, _clear_by_deactivate, _clear_by_destroy, _clear_by_history_reset],
+    ids=["stop", "activate", "deactivate", "destroy", "history_reset"],
+)
+async def test_operations_clear_played_song_keys(fake_guild, fake_text_channel, operation):
+    """Validates: Requirements 2.8 (bugfix track-start-skip)"""
+    player, _ = await _player_with_autoplay_context(fake_guild, fake_text_channel)
+
+    await operation(player)
+
+    assert player._artist_song_keys == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delivers_audio", "expected_result", "expected_keys"),
+    [(False, "falha_inicio", set()), (True, "fim", {"next level"})],
+    ids=["start_failure", "first_frame"],
+)
+async def test_song_key_registered_only_after_first_frame(
+    fake_guild, fake_text_channel, monkeypatch, delivers_audio, expected_result, expected_keys
+):
+    """Validates: Requirements 2.8 (bugfix track-start-skip)"""
+    import cogs.music as music
+    from test_stream_start_failures import (
+        _ArtistProviderWithHold,
+        _CountingExtract,
+        _record_finishes,
+        _start_artist_player,
+    )
+    from test_stream_start_preservation import _artist as _aespa, _until
+
+    monkeypatch.setattr(music, "STREAM_RETRY_DELAY", 0, raising=False)
+    vc = fake_guild.voice_client
+    track = _aespa("aespa-nl", "aespa 에스파 'Next Level' MV")
+    extract = _CountingExtract({track.url: track.title})
+    monkeypatch.setattr(music, "_extract", extract)
+    _start_artist_player(monkeypatch, vc, playing_ids={"aespa-nl"} if delivers_audio else set())
+
+    player, _ = await _new_player(fake_guild, fake_text_channel, IntegrationRepository())
+    player.state.autoplay_enabled = False
+    player.artist_provider = _ArtistProviderWithHold([track])
+    await player.activate_artist_mode("aespa")
+    finished = _record_finishes(player)
+    player._task = asyncio.create_task(player._player_loop())
+    try:
+        await _until(lambda: len(finished) == 1)
+
+        assert finished == [("aespa-nl", expected_result)]
+        expected_attempts = 1 if delivers_audio else music.STREAM_START_RETRIES + 1
+        assert len(extract.calls) == expected_attempts
+        assert player._artist_song_keys == expected_keys
+    finally:
+        await player.destroy(None)
+        await asyncio.gather(player._task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

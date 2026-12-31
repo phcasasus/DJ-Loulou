@@ -123,6 +123,9 @@ class FakeVoiceClient:
         self.play_calls.append((source, after))
         self._after = after
         self._playing = True
+        emit_audio = getattr(source, "emit_audio", None)
+        if callable(emit_audio) and getattr(source, "auto_start", False):
+            emit_audio()
 
     def pause(self) -> None:
         if self._playing:

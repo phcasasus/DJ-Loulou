@@ -49,11 +49,19 @@ class FakeArtistProvider:
         self.result = result
         self.gate = gate
         self.calls: list[tuple[str, frozenset[str], str | None]] = []
+        # Guardado à parte para não mudar o formato das tuplas em ``calls``.
+        self.played_songs_calls: list[frozenset[str]] = []
 
     async def fetch_qualified(
-        self, artist_name: str, history: frozenset[str], current_id: str | None
+        self,
+        artist_name: str,
+        history: frozenset[str],
+        current_id: str | None,
+        *,
+        played_songs: frozenset[str] = frozenset(),
     ) -> object:
         self.calls.append((artist_name, history, current_id))
+        self.played_songs_calls.append(played_songs)
         if self.gate is not None:
             await self.gate.wait()
         if isinstance(self.result, BaseException):

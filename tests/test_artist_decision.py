@@ -154,7 +154,7 @@ class _PendingArtistProvider:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def fetch_qualified(self, *_args):
+    async def fetch_qualified(self, *_args, **_kwargs):
         self.calls += 1
         await asyncio.Event().wait()
 

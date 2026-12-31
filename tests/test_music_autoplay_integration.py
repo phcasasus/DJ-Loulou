@@ -7,6 +7,7 @@ fakes compartilhados, sem chamar Discord, YouTube ou FFmpeg reais.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -89,13 +90,30 @@ class IntegrationCog:
 
 
 class FakeWatchedAudio:
-    """Substitui a cadeia FFmpeg/discord para permitir observar voice_client.play."""
+    """Substitui a cadeia FFmpeg/discord para permitir observar voice_client.play.
 
-    def __init__(self, original: Any, volume: float) -> None:
+    Com ``auto_start`` verdadeiro, ``FakeVoiceClient.play`` chama ``emit_audio()``
+    logo após iniciar, simulando o First_Frame. Testes que precisam controlar o
+    início desligam ``auto_start`` e chamam ``emit_audio()`` manualmente.
+    """
+
+    auto_start = True
+
+    def __init__(self, original: Any, volume: float, on_first_audio: Any = None) -> None:
         self.original = original
         self.volume = volume
+        self.on_first_audio = on_first_audio
+        self.audio_started = False
         self.last_read = 0.0
         self.cleaned = False
+
+    def emit_audio(self) -> None:
+        """Simula um quadro de áudio lido; o callback só dispara no primeiro."""
+        first = not self.audio_started
+        self.audio_started = True
+        self.last_read = time.monotonic()
+        if first and self.on_first_audio is not None:
+            self.on_first_audio()
 
     def cleanup(self) -> None:
         self.cleaned = True
