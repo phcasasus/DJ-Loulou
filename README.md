@@ -21,6 +21,7 @@ O bot **inicia sozinho junto com o Windows**, sem nenhuma janela — só um **í
 |---|---|
 | `/play <link ou nome>` | Toca YouTube/SoundCloud (link ou playlist), faixa do Spotify, ou busca por nome |
 | `/playnext <link ou nome>` | Igual ao `/play`, mas fura a fila (toca logo após a música atual) |
+| `/artista [nome]` | Liga o Modo Artista: quando a fila acabar, toca só músicas desse artista. Sem nome, desliga |
 | `/pause` / `/resume` | Pausa / retoma |
 | `/skip` | Pula para a próxima da fila |
 | `/stop` | Para e limpa a fila (bot continua no canal) |
@@ -34,7 +35,7 @@ O bot **inicia sozinho junto com o Windows**, sem nenhuma janela — só um **í
 | `/leave` | Bot sai do canal de voz |
 | `/help` | Lista todos os comandos |
 
-A mensagem de **"Tocando agora" tem botões** de pausar/retomar, pular e parar — dá para controlar sem digitar comando.
+A mensagem de **"Tocando agora" tem botões** de pausar/retomar, pular e parar — dá para controlar sem digitar comando. O botão **"Modo artista"** liga o modo pedindo o nome do artista e, com o modo ligado, desliga com um clique.
 
 **Fila persistente:** se o bot ou o PC reiniciar no meio da sessão, o bot volta ao canal de voz e retoma a fila de onde parou (a música atual recomeça do início) — desde que ainda tenha alguém no canal. A fila fica salva em `queue_state.json`.
 

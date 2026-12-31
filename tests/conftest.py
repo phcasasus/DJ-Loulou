@@ -58,10 +58,14 @@ class FakeTextChannel:
 class FakeInteractionResponse:
     def __init__(self) -> None:
         self.messages: list[FakeMessage] = []
+        self.modals: list[Any] = []
         self.deferred = False
 
     def is_done(self) -> bool:
         return self.deferred or bool(self.messages)
+
+    async def send_modal(self, modal: Any) -> None:
+        self.modals.append(modal)
 
     async def send_message(self, content: str | None = None, **kwargs: Any) -> FakeMessage:
         message = FakeMessage(content=content, ephemeral=kwargs.get("ephemeral", False))

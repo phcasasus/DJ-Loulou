@@ -89,3 +89,52 @@ def test_track_snapshot_preserves_origin_and_youtube_metadata():
         "is_live": False,
     }
     assert Track.from_snapshot(snapshot) == track
+
+
+def test_artist_track_snapshot_round_trips_artist_query():
+    """Validates: Requirements 8.1"""
+    track = Track(
+        url="https://www.youtube.com/watch?v=artista1",
+        title="Faixa do artista",
+        duration=200,
+        origin=TrackOrigin.ARTIST,
+        provider="youtube",
+        video_id="artista1",
+        artist_query="Gusttavo Lima",
+    )
+
+    snapshot = track.to_snapshot()
+
+    assert snapshot["origin"] == "artist"
+    assert snapshot["artist_query"] == "Gusttavo Lima"
+    assert Track.from_snapshot(snapshot) == track
+
+
+def test_snapshot_without_artist_query_restores_none():
+    """Validates: Requirements 8.1"""
+    payload = {
+        "url": "https://www.youtube.com/watch?v=video123",
+        "title": "Faixa",
+        "duration": 120,
+        "requested_by_id": None,
+        "requested_by_name": None,
+        "origin": "automatic",
+        "provider": "youtube",
+        "video_id": "video123",
+        "is_live": False,
+    }
+
+    track = Track.from_snapshot(payload)
+
+    assert track.artist_query is None
+    assert "artist_query" not in track.to_snapshot()
+
+
+def test_playback_state_artist_defaults():
+    """Validates: Requirements 1.10"""
+    state = PlaybackState()
+
+    assert state.artist_mode_enabled is False
+    assert state.artist_name is None
+    assert state.artist_history == set()
+    assert PlaybackState().artist_history is not state.artist_history

@@ -53,7 +53,8 @@ def _recoverable_snapshots(draw: st.DrawFn) -> dict[str, Any]:
     )
     history = draw(st.lists(_ID, unique=True, max_size=6)) if source else []
 
-    current_origin = draw(st.sampled_from(tuple(TrackOrigin)))
+    # Snapshots legados só conhecem as origens anteriores ao Modo Artista.
+    current_origin = draw(st.sampled_from((TrackOrigin.EXPLICIT, TrackOrigin.AUTOMATIC)))
     if current_origin is TrackOrigin.AUTOMATIC and source is None:
         source_id = draw(_ID)
         source = {

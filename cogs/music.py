@@ -5,12 +5,14 @@ import glob
 import html as html_lib
 import json
 import logging
+import math
 import os
 import random
 import re
 import shutil
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
@@ -162,6 +164,7 @@ class TrackOrigin(str, Enum):
 
     EXPLICIT = "explicit"
     AUTOMATIC = "automatic"
+    ARTIST = "artist"
 
 
 @dataclass(frozen=True)
@@ -183,6 +186,15 @@ class RecommendationDecision:
     playback_version: int
 
 
+@dataclass(frozen=True)
+class ArtistDecision:
+    """Instantâneo imutável das condições que autorizam uma busca do Modo Artista."""
+
+    artist_name: str
+    loop_mode: str
+    playback_version: int
+
+
 @dataclass
 class Track:
     """Faixa normalizada, sem URL temporária de stream."""
@@ -196,6 +208,7 @@ class Track:
     provider: str = "unknown"
     video_id: str | None = None
     is_live: bool = False
+    artist_query: str | None = None  # preenchido somente em faixas do Modo Artista
 
     @property
     def requested_by(self) -> str:
@@ -213,6 +226,9 @@ class Track:
         """Representação JSON compatível enquanto a persistência é migrada."""
         payload = asdict(self)
         payload["origin"] = self.origin.value
+        if payload["artist_query"] is None:
+            # Faixas fora do Modo Artista mantêm exatamente o formato anterior.
+            del payload["artist_query"]
         return payload
 
     @classmethod
@@ -237,6 +253,9 @@ class PlaybackState:
     loop_mode: Literal["off", "musica", "fila"] = "off"
     volume: float = 0.5
     playback_version: int = 0
+    artist_mode_enabled: bool = False
+    artist_name: str | None = None  # Last_Artist_Name, mantido após desativar
+    artist_history: set[str] = field(default_factory=set)
 
 
 class PersistenceError(RuntimeError):
@@ -273,6 +292,8 @@ class StateRepository:
             "is_live",
         }
     )
+    # Campos do Modo Artista: ausentes por completo num Legacy_Snapshot ou presentes juntos.
+    _ARTIST_SNAPSHOT_FIELDS = frozenset({"artist_mode_enabled", "artist_name", "artist_history"})
 
     def __init__(self, path: str = STATE_FILE):
         self.path = path
@@ -310,7 +331,10 @@ class StateRepository:
 
     @classmethod
     def _validate_track(cls, payload: object, *, location: str) -> dict:
-        if not isinstance(payload, dict) or set(payload) != cls._TRACK_FIELDS:
+        if not isinstance(payload, dict) or set(payload) not in (
+            cls._TRACK_FIELDS,
+            cls._TRACK_FIELDS | {"artist_query"},
+        ):
             raise PersistenceError(f"{location} contém campos ausentes ou desconhecidos")
         try:
             track = Track.from_snapshot(payload)
@@ -332,7 +356,34 @@ class StateRepository:
             raise PersistenceError(f"{location}.video_id inválido")
         if not isinstance(track.is_live, bool):
             raise PersistenceError(f"{location}.is_live inválido")
+        if track.origin is TrackOrigin.ARTIST:
+            if track.artist_query is None or track.artist_query != validate_artist_name(track.artist_query):
+                raise PersistenceError(f"{location}.artist_query inválido para faixa do Modo Artista")
+        elif "artist_query" in payload:
+            raise PersistenceError(f"{location}.artist_query só é permitido em faixas do Modo Artista")
         return track.to_snapshot()
+
+    @classmethod
+    def _validate_artist_fields(cls, snapshot: dict) -> tuple[bool, str | None, list[str]]:
+        """Valida os campos do Modo Artista; Legacy_Snapshot sai com o modo desligado."""
+        if "artist_mode_enabled" not in snapshot:
+            return False, None, []
+        enabled = snapshot["artist_mode_enabled"]
+        if not isinstance(enabled, bool):
+            raise PersistenceError("artist_mode_enabled deve ser booleano")
+        name = snapshot["artist_name"]
+        if name is not None and name != validate_artist_name(name):
+            raise PersistenceError("artist_name deve ter de 1 a 100 caracteres sem espaços nas pontas")
+        if enabled and name is None:
+            raise PersistenceError("Modo Artista ativo requer artist_name válido")
+        history = snapshot["artist_history"]
+        if not isinstance(history, list) or any(not isinstance(video_id, str) or not video_id.strip() for video_id in history):
+            raise PersistenceError("artist_history deve conter IDs não vazios")
+        if len(history) != len(set(history)):
+            raise PersistenceError("artist_history contém IDs duplicados")
+        if history and not enabled:
+            raise PersistenceError("artist_history não vazio requer Modo Artista ativo")
+        return enabled, name, list(history)
 
     @classmethod
     def validate(cls, document: object) -> dict:
@@ -351,8 +402,12 @@ class StateRepository:
         for guild_id, snapshot in guilds.items():
             if not isinstance(guild_id, str) or not guild_id.isdecimal() or int(guild_id) <= 0:
                 raise PersistenceError("ID de guild inválido")
-            if not isinstance(snapshot, dict) or set(snapshot) != cls._SNAPSHOT_FIELDS:
+            if not isinstance(snapshot, dict) or set(snapshot) not in (
+                cls._SNAPSHOT_FIELDS,
+                cls._SNAPSHOT_FIELDS | cls._ARTIST_SNAPSHOT_FIELDS,
+            ):
                 raise PersistenceError(f"snapshot da guild {guild_id} incompleto ou desconhecido")
+            artist_mode_enabled, artist_name, artist_history = cls._validate_artist_fields(snapshot)
 
             voice_channel_id = cls._validate_id(snapshot["voice_channel_id"], "voice_channel_id")
             text_channel_id = cls._validate_id(snapshot["text_channel_id"], "text_channel_id", nullable=True)
@@ -395,6 +450,9 @@ class StateRepository:
                 "automatic_history": list(history),
                 "volume": float(volume),
                 "loop_mode": loop_mode,
+                "artist_mode_enabled": artist_mode_enabled,
+                "artist_name": artist_name,
+                "artist_history": artist_history,
             }
         return {"schema_version": cls.SCHEMA_VERSION, "guilds": validated_guilds}
 
@@ -443,12 +501,32 @@ YTDL_RECOMMENDATION_OPTS = {
     "socket_timeout": RECOMMENDATION_TIMEOUT,
 }
 
+ARTIST_NAME_MAX = 100
+ARTIST_SEARCH_LIMIT = 25
+ARTIST_MAX_DURATION = 600  # segundos; exclui compilações e álbuns completos
+ARTIST_BUTTON_LABEL_MAX = 80  # limite do Discord para rótulos de botão
+YTDL_ARTIST_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "extract_flat": "in_playlist",
+    "playlistend": ARTIST_SEARCH_LIMIT,
+    "socket_timeout": RECOMMENDATION_TIMEOUT,
+}
+
 
 @dataclass(frozen=True)
 class RecommendationResult:
     """Uma candidata automática normalizada e pronta para a validação do player."""
 
     track: Track
+
+
+@dataclass(frozen=True)
+class ArtistResult:
+    """Uma faixa do artista escolhida e se o histórico do artista precisou ser reiniciado."""
+
+    track: Track
+    history_reset: bool
 
 
 @dataclass(frozen=True)
@@ -684,7 +762,222 @@ def fmt_track_origin(track: Track) -> str:
     """Identifica se a faixa atual foi pedida por um membro ou recomendada."""
     if track.origin is TrackOrigin.AUTOMATIC:
         return "Recomendação automática"
+    if track.origin is TrackOrigin.ARTIST:
+        return f"Modo artista: {track.artist_query}"
     return f"solicitação de {track.requested_by}"
+
+
+ARTIST_BUTTON_PREFIX = "Modo artista: "
+ARTIST_BUTTON_OFF_LABEL = f"{ARTIST_BUTTON_PREFIX}desligado"
+
+
+def validate_artist_name(raw: str | None) -> str | None:
+    """Remove espaços nas pontas; devolve o nome se tiver 1..100 caracteres, senão None."""
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if 1 <= len(name) <= ARTIST_NAME_MAX:
+        return name
+    return None
+
+
+def _strip_combining(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def normalize_name(text: str) -> str:
+    """NFKD, remove marcas combinantes, casefold e reduz espaços consecutivos a um."""
+    # A segunda passagem cobre os poucos caracteres cujo casefold gera marcas
+    # combinantes, mantendo a função idempotente.
+    folded = _strip_combining(_strip_combining(text).casefold())
+    return " ".join(folded.split())
+
+
+def fmt_artist_mode(state: PlaybackState) -> str:
+    """Estado do Modo Artista para /queue, /nowplaying e o anúncio "Tocando agora"."""
+    if state.artist_mode_enabled and state.artist_name:
+        return f"ligado: {state.artist_name}"
+    return "desligado"
+
+
+def fmt_artist_button_label(enabled: bool, name: str | None) -> str:
+    """Rótulo do botão do Modo Artista, truncado para o limite do Discord."""
+    if not enabled or not name:
+        return ARTIST_BUTTON_OFF_LABEL
+    label = ARTIST_BUTTON_PREFIX + name
+    if len(label) <= ARTIST_BUTTON_LABEL_MAX:
+        return label
+    room = ARTIST_BUTTON_LABEL_MAX - len(ARTIST_BUTTON_PREFIX) - len("...")
+    return f"{ARTIST_BUTTON_PREFIX}{name[:room].rstrip()}..."
+
+
+ARTIST_MATCH_FIELDS = ("artist", "artists", "creator", "channel", "uploader", "title")
+ARTIST_REJECTED_LIVE_STATUS = frozenset({"is_live", "is_upcoming", "post_live"})
+
+
+def artist_candidate_matches(entry: dict, normalized_artist: str) -> bool:
+    """True se o nome normalizado estiver contido em artist, artists, creator,
+    channel, uploader ou title normalizados.
+
+    ``artists`` pode ser uma string ou uma lista de strings; valores de outros
+    tipos são ignorados. Um nome normalizado vazio nunca casa.
+    """
+    if not isinstance(entry, dict) or not isinstance(normalized_artist, str) or not normalized_artist:
+        return False
+    for key in ARTIST_MATCH_FIELDS:
+        value = entry.get(key)
+        values = value if isinstance(value, (list, tuple)) else (value,)
+        for item in values:
+            if isinstance(item, str) and normalized_artist in normalize_name(item):
+                return True
+    return False
+
+
+def _artist_entry_duration(value: object) -> int | None:
+    """Duração em segundos de 0 a ARTIST_MAX_DURATION, ou None se desconhecida/fora da faixa.
+
+    ``bool`` é rejeitado. Floats finitos são aceitos e truncados com ``int`` depois
+    da verificação de faixa (o flat do yt-dlp às vezes entrega ``212.0``), então
+    ``600.5`` é rejeitado e ``212.9`` vira ``212``. NaN e infinitos são rejeitados.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not 0 <= value <= ARTIST_MAX_DURATION:
+        return None
+    return int(value)
+
+
+def qualified_artist_track(entry: dict, artist_name: str) -> Track | None:
+    """Converte uma entrada em Artist_Track se for Qualified_Artist_Candidate:
+    vídeo YouTube com ID válido, não live (is_live/live_status), duração
+    conhecida de 0..600 s, título não vazio e nome compatível. A URL guardada é
+    sempre https://www.youtube.com/watch?v=<id>, nunca uma URL de stream.
+
+    ``artist_name`` precisa já estar validado (igual a ``validate_artist_name``);
+    caso contrário nenhuma faixa é construída, para que ``artist_query`` sempre
+    respeite a validação da persistência.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if not isinstance(artist_name, str) or validate_artist_name(artist_name) != artist_name:
+        return None
+    value = entry.get("id") or entry.get("video_id")
+    video_id = value.strip() if isinstance(value, str) else ""
+    if not TrackResolver._YOUTUBE_ID_RE.fullmatch(video_id):
+        return None
+    if entry.get("is_live") or entry.get("live_status") in ARTIST_REJECTED_LIVE_STATUS:
+        return None
+    duration = _artist_entry_duration(entry.get("duration"))
+    if duration is None:
+        return None
+    title = entry.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    if not artist_candidate_matches(entry, normalize_name(artist_name)):
+        return None
+    return Track(
+        url=f"https://www.youtube.com/watch?v={video_id}",
+        title=title.strip(),
+        duration=duration,
+        requested_by_id=None,
+        requested_by_name=None,
+        origin=TrackOrigin.ARTIST,
+        provider="youtube",
+        video_id=video_id,
+        is_live=False,
+        artist_query=artist_name,
+    )
+
+
+def select_artist_candidate(
+    entries: list[dict],
+    artist_name: str,
+    history: frozenset[str],
+    current_id: str | None,
+    rng: random.Random,
+) -> tuple[Track | None, bool]:
+    """Devolve (faixa, history_reset).
+
+    - qualified = candidatas qualificadas, sem duplicar ID, com ID != current_id
+    - available = qualified sem IDs do histórico
+    - available não vazio → (rng.choice(available), False)
+    - qualified não vazio → (rng.choice(qualified), True)   # Req. 4.6
+    - caso contrário → (None, False)
+    """
+    qualified: list[Track] = []
+    seen: set[str] = set()
+    for entry in entries or ():
+        track = qualified_artist_track(entry, artist_name)
+        if track is None or track.video_id in seen or track.video_id == current_id:
+            continue
+        seen.add(track.video_id)
+        qualified.append(track)
+    available = [track for track in qualified if track.video_id not in history]
+    if available:
+        return rng.choice(available), False
+    if qualified:
+        return rng.choice(qualified), True
+    return None, False
+
+
+class ArtistProvider:
+    """Busca faixas de um artista no YouTube e escolhe uma candidata qualificada."""
+
+    def __init__(
+        self,
+        *,
+        extractor=None,
+        rng: random.Random | None = None,
+        timeout: float = RECOMMENDATION_TIMEOUT,
+        search_limit: int = ARTIST_SEARCH_LIMIT,
+    ):
+        self._extractor = extractor or _extract
+        self._rng = rng if rng is not None else random.Random()
+        self.timeout = timeout
+        self.search_limit = max(1, search_limit)
+
+    def _query_for(self, artist_name: str) -> str:
+        # O prefixo ``ytsearchN:`` faz o yt-dlp tratar o nome como texto de busca,
+        # mesmo que ele pareça uma URL.
+        return f"ytsearch{self.search_limit}:{artist_name}"
+
+    def _options(self) -> dict:
+        return {**YTDL_ARTIST_OPTS, "playlistend": self.search_limit}
+
+    @staticmethod
+    def _entries(info: object) -> list[dict]:
+        return RecommendationProvider._entries(info)
+
+    async def fetch_qualified(
+        self,
+        artist_name: str,
+        history: frozenset[str],
+        current_id: str | None,
+    ) -> ArtistResult | NoQualifiedRecommendation | RecommendationFailure:
+        """Busca em thread e devolve uma faixa qualificada do artista."""
+        query = self._query_for(artist_name)
+        try:
+            async with asyncio.timeout(self.timeout):
+                info = await asyncio.to_thread(self._extractor, self._options(), query)
+        except TimeoutError:
+            log.warning("Tempo esgotado ao buscar músicas do artista %r", artist_name)
+            return RecommendationFailure("timeout")
+        except Exception as exc:
+            log.warning(
+                "Falha ao buscar músicas do artista %r: %s", artist_name, type(exc).__name__
+            )
+            return RecommendationFailure("extractor_error")
+
+        entries = self._entries(info)[: self.search_limit]
+        track, history_reset = select_artist_candidate(
+            entries, artist_name, history, current_id, self._rng
+        )
+        if track is None:
+            return NoQualifiedRecommendation()
+        return ArtistResult(track, history_reset)
 
 
 class WatchedAudio(discord.PCMVolumeTransformer):
@@ -713,6 +1006,9 @@ class PlayerControls(discord.ui.View):
         super().__init__(timeout=None)
         self.player = player
         self.autoplay.label = f"Autoplay: {fmt_autoplay(player.state.autoplay_enabled)}"
+        self.artist_mode.label = fmt_artist_button_label(
+            player.state.artist_mode_enabled, player.state.artist_name
+        )
 
     def _vc(self):
         return self.player.guild.voice_client
@@ -788,6 +1084,58 @@ class PlayerControls(discord.ui.View):
         if enabled:
             await self.player.maybe_request_recommendation()
 
+    @discord.ui.button(
+        label=ARTIST_BUTTON_OFF_LABEL,
+        style=discord.ButtonStyle.secondary,
+        custom_id="music:artist-mode",
+    )
+    async def artist_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Desliga o Modo Artista se ativo; senão abre o modal para escolher o artista."""
+        if self.player.state.artist_mode_enabled:
+            await interaction.response.defer(ephemeral=True)
+            await self.player.deactivate_artist_mode()
+            await interaction.followup.send(
+                f"Modo artista desligado. Autoplay: {fmt_autoplay(self.player.state.autoplay_enabled)}.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(
+            ArtistNameModal(self.player, default=self.player.state.artist_name)
+        )
+
+
+class ArtistNameModal(discord.ui.Modal, title="Modo artista"):
+    """Pede o nome do artista e liga o Modo Artista no envio."""
+
+    def __init__(self, player: "MusicPlayer", default: str | None = None):
+        super().__init__()
+        self.player = player
+        self.nome = discord.ui.TextInput(
+            label="Artista",
+            max_length=ARTIST_NAME_MAX,
+            required=True,
+            default=default,
+        )
+        self.add_item(self.nome)
+
+    def _player_active(self) -> bool:
+        player = self.player
+        players = getattr(player.cog, "players", {})
+        return player._connected_locked() and players.get(player.guild.id) is player
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = validate_artist_name(self.nome.value)
+        if name is None:
+            return await interaction.response.send_message(
+                "Informe o nome de um artista.", ephemeral=True
+            )
+        if not self._player_active():
+            return await interaction.response.send_message(
+                "Nao estou em um canal de voz.", ephemeral=True
+            )
+        await self.player.activate_artist_mode(name)
+        await interaction.response.send_message(f"Modo artista ligado: **{name}**.", ephemeral=True)
+
 
 class MusicPlayer:
     """Máquina de estados de reprodução isolada por servidor.
@@ -806,9 +1154,10 @@ class MusicPlayer:
         self.explicit_queue: deque[Track] = deque()
         self.lock = asyncio.Lock()
         self.recommendation_provider = RecommendationProvider()
+        self.artist_provider = ArtistProvider()
         self.recommendation_task: asyncio.Task | None = None
-        self._recommendation_decision: RecommendationDecision | None = None
-        self._pending_automatic: tuple[RecommendationDecision, Track] | None = None
+        self._recommendation_decision: RecommendationDecision | ArtistDecision | None = None
+        self._pending_automatic: tuple[RecommendationDecision | ArtistDecision, Track] | None = None
         self._recommendation_failure_version: int | None = None
         self._last_finished: Track | None = None
         self._skipping = False
@@ -866,7 +1215,17 @@ class MusicPlayer:
         elif task is not asyncio.current_task():
             task.cancel()
 
-    def _decision_valid_locked(self, decision: RecommendationDecision) -> bool:
+    def _decision_valid_locked(self, decision: RecommendationDecision | ArtistDecision) -> bool:
+        if isinstance(decision, ArtistDecision):
+            return (
+                self._connected_locked()
+                and self.current is None
+                and self.state.artist_mode_enabled
+                and self.state.artist_name == decision.artist_name
+                and not self.explicit_queue
+                and self.loop_mode == decision.loop_mode == "off"
+                and self.state.playback_version == decision.playback_version
+            )
         return (
             self._connected_locked()
             and self.current is None
@@ -876,6 +1235,24 @@ class MusicPlayer:
             and self.loop_mode == decision.loop_mode == "off"
             and self.state.recommendation_source == decision.source
             and self.state.playback_version == decision.playback_version
+            and not self.state.artist_mode_enabled
+        )
+
+    def _new_artist_decision_locked(self) -> ArtistDecision | None:
+        if (
+            self.current is not None
+            or not self._connected_locked()
+            or not self.state.artist_mode_enabled
+            or self.state.artist_name is None
+            or self.loop_mode != "off"
+            or self.explicit_queue
+            or self._recommendation_failure_version == self.state.playback_version
+        ):
+            return None
+        return ArtistDecision(
+            artist_name=self.state.artist_name,
+            loop_mode="off",
+            playback_version=self.state.playback_version,
         )
 
     def _new_recommendation_decision_locked(self) -> RecommendationDecision | None:
@@ -1033,15 +1410,84 @@ class MusicPlayer:
             # selecione outra recomendacao depois de esvaziar a fila.
             self.state.recommendation_source = None
             self.state.automatic_history.clear()
+            # /stop desliga o Modo Artista; artist_name fica como Last_Artist_Name.
+            self.state.artist_mode_enabled = False
+            self.state.artist_history.clear()
             self.state.playback_version += 1
             self._recommendation_failure_version = None
             self._invalidate_recommendation_locked()
             self._wakeup.set()
         self.stop_current()
         self._persist()
+        await self.refresh_controls()
 
-    async def select_next_action(self) -> tuple[str, Track | RecommendationDecision | tuple[RecommendationDecision, Track] | None]:
-        """Seleciona sob lock: repetição, explícita, Autoplay ou inatividade."""
+    async def activate_artist_mode(self, name: str) -> None:
+        """Liga o Modo Artista com ``name`` (já validado) sem tocar no Autoplay.
+
+        A faixa atual continua tocando; a nova versão invalida qualquer busca em
+        andamento e libera uma nova seleção imediata.
+        """
+        async with self.lock:
+            self.state.artist_mode_enabled = True
+            self.state.artist_name = name
+            self.state.artist_history.clear()
+            self.state.playback_version += 1
+            self._recommendation_failure_version = None
+            self._invalidate_recommendation_locked()
+            self._wakeup.set()
+        self._persist()
+        await self.refresh_controls()
+
+    async def deactivate_artist_mode(self) -> bool:
+        """Desliga o Modo Artista; devolve False se ele já estava desligado.
+
+        ``artist_name`` é mantido como Last_Artist_Name e a faixa atual não é
+        interrompida (Req. 2.7). A preferência de Autoplay volta a valer.
+        """
+        async with self.lock:
+            if not self.state.artist_mode_enabled:
+                return False
+            self.state.artist_mode_enabled = False
+            self.state.artist_history.clear()
+            self.state.playback_version += 1
+            self._recommendation_failure_version = None
+            self._invalidate_recommendation_locked()
+            self._wakeup.set()
+        self._persist()
+        await self.refresh_controls()
+        return True
+
+    async def refresh_controls(self) -> None:
+        """Atualiza o rótulo do botão do Modo Artista na mensagem "Tocando agora".
+
+        Seguro sem mensagem ou view. Falha ao editar vira aviso no log; a mudança
+        de estado já aplicada é mantida (Req. 10.14).
+        """
+        view = self._now_view
+        message = self._now_msg
+        if view is None or message is None:
+            return
+        view.artist_mode.label = fmt_artist_button_label(
+            self.state.artist_mode_enabled, self.state.artist_name
+        )
+        try:
+            await message.edit(view=view)
+        except discord.HTTPException:
+            log.warning(
+                "Não consegui atualizar o botão do Modo Artista da guild %s.", self.guild.id
+            )
+
+    async def select_next_action(
+        self,
+    ) -> tuple[
+        str,
+        Track
+        | RecommendationDecision
+        | ArtistDecision
+        | tuple[RecommendationDecision | ArtistDecision, Track]
+        | None,
+    ]:
+        """Seleciona sob lock: repetição, explícita, Modo Artista ou Autoplay, ou inatividade."""
         async with self.lock:
             if self.current is not None:
                 return "playing", None
@@ -1060,21 +1506,37 @@ class MusicPlayer:
                 return "waiting", None
             if self.recommendation_task is not None and self.recommendation_task.done():
                 self.recommendation_task = None
-            decision = self._new_recommendation_decision_locked()
+            decision = self._new_automatic_decision_locked()
             return ("recommendation", decision) if decision is not None else ("idle", None)
 
-    async def maybe_request_recommendation(self, decision: RecommendationDecision | None = None) -> bool:
+    def _new_automatic_decision_locked(self) -> RecommendationDecision | ArtistDecision | None:
+        """Modo Artista ativo substitui o Autoplay; inativo, a regra do Autoplay é a de sempre."""
+        if self.state.artist_mode_enabled:
+            return self._new_artist_decision_locked()
+        return self._new_recommendation_decision_locked()
+
+    async def maybe_request_recommendation(
+        self, decision: RecommendationDecision | ArtistDecision | None = None
+    ) -> bool:
         """Inicia no máximo uma busca; a tarefa revalida o resultado antes de aceitá-lo."""
         async with self.lock:
             if self.recommendation_task is not None and not self.recommendation_task.done():
                 return False
             if self.recommendation_task is not None:
                 self.recommendation_task = None
-            decision = decision or self._new_recommendation_decision_locked()
+            decision = decision or self._new_automatic_decision_locked()
             if decision is None or not self._decision_valid_locked(decision):
                 return False
             self._recommendation_decision = decision
             current_id = self.current.video_id if self.current else None
+            if isinstance(decision, ArtistDecision):
+                # Mesmo slot do Autoplay: no máximo uma busca por servidor (Req. 3.4).
+                self.recommendation_task = self.bot.loop.create_task(
+                    self._fetch_artist_track(
+                        decision, frozenset(self.state.artist_history), current_id
+                    )
+                )
+                return True
             excluded_ids = frozenset(self.state.automatic_history)
             self.recommendation_task = self.bot.loop.create_task(
                 self._fetch_recommendation(decision, excluded_ids, current_id)
@@ -1118,15 +1580,81 @@ class MusicPlayer:
                     self._recommendation_decision = None
                 self._wakeup.set()
 
-    async def accept_recommendation(self, decision: RecommendationDecision, candidate: Track) -> bool:
-        """Aceita uma única candidata somente se o contexto capturado ainda for válido."""
-        async with self.lock:
-            valid_candidate = (
-                candidate.origin is TrackOrigin.AUTOMATIC
-                and candidate.youtube_source is not None
-                and candidate.video_id != decision.source.video_id
-                and candidate.video_id not in self.state.automatic_history
+    async def _fetch_artist_track(
+        self,
+        decision: ArtistDecision,
+        history: frozenset[str],
+        current_id: str | None,
+    ) -> None:
+        """Busca uma faixa do artista; o resultado só é aceito se a decisão continuar válida."""
+        name = decision.artist_name
+        try:
+            result = await self.artist_provider.fetch_qualified(name, history, current_id)
+            if isinstance(result, ArtistResult):
+                await self.accept_recommendation(
+                    decision, result.track, history_reset=result.history_reset
+                )
+                return
+            if isinstance(result, NoQualifiedRecommendation):
+                message = f"Nao encontrei musicas de **{name}** para continuar. Vou aguardar novas musicas."
+            else:
+                message = f"Nao consegui buscar musicas de **{name}**. Vou aguardar novas musicas."
+            async with self.lock:
+                valid = self._decision_valid_locked(decision) and self._recommendation_decision == decision
+                if valid:
+                    self._recommendation_failure_version = self.state.playback_version
+            if valid:
+                await self._announce(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "Falha inesperada ao coordenar busca do artista da guild %s: %s",
+                self.guild.id,
+                type(exc).__name__,
             )
+            async with self.lock:
+                valid = self._decision_valid_locked(decision) and self._recommendation_decision == decision
+                if valid:
+                    self._recommendation_failure_version = self.state.playback_version
+            if valid:
+                await self._announce(
+                    f"Nao consegui buscar musicas de **{name}**. Vou aguardar novas musicas."
+                )
+        finally:
+            async with self.lock:
+                if self.recommendation_task is asyncio.current_task():
+                    self.recommendation_task = None
+                if self._recommendation_decision == decision and self._pending_automatic is None:
+                    self._recommendation_decision = None
+                self._wakeup.set()
+
+    async def accept_recommendation(
+        self,
+        decision: RecommendationDecision | ArtistDecision,
+        candidate: Track,
+        history_reset: bool = False,
+    ) -> bool:
+        """Aceita uma única candidata somente se o contexto capturado ainda for válido.
+
+        ``history_reset`` só vale para ``ArtistDecision`` (Req. 4.6); o ramo do
+        Autoplay o ignora.
+        """
+        async with self.lock:
+            if isinstance(decision, ArtistDecision):
+                valid_candidate = (
+                    candidate.origin is TrackOrigin.ARTIST
+                    and candidate.artist_query == decision.artist_name
+                    and candidate.youtube_source is not None
+                    and (history_reset or candidate.video_id not in self.state.artist_history)
+                )
+            else:
+                valid_candidate = (
+                    candidate.origin is TrackOrigin.AUTOMATIC
+                    and candidate.youtube_source is not None
+                    and candidate.video_id != decision.source.video_id
+                    and candidate.video_id not in self.state.automatic_history
+                )
             if (
                 not valid_candidate
                 or self._recommendation_decision != decision
@@ -1134,6 +1662,8 @@ class MusicPlayer:
                 or self._pending_automatic is not None
             ):
                 return False
+            if isinstance(decision, ArtistDecision) and history_reset:
+                self.state.artist_history.clear()
             self._pending_automatic = (decision, candidate)
             self._wakeup.set()
             return True
@@ -1154,6 +1684,9 @@ class MusicPlayer:
             "automatic_history": sorted(self.state.automatic_history),
             "volume": self.volume,
             "loop_mode": self.loop_mode,
+            "artist_mode_enabled": self.state.artist_mode_enabled,
+            "artist_name": self.state.artist_name,
+            "artist_history": sorted(self.state.artist_history),
         }
 
     def stop_current(self):
@@ -1177,9 +1710,14 @@ class MusicPlayer:
                 self.state.playback_version += 1
                 self._recommendation_failure_version = None
                 self._invalidate_recommendation_locked()
-        elif track.video_id:
-            self.state.automatic_history.add(track.video_id)
-            self._recommendation_decision = None
+        elif track.origin is TrackOrigin.AUTOMATIC:
+            if track.video_id:
+                self.state.automatic_history.add(track.video_id)
+                self._recommendation_decision = None
+        elif track.origin is TrackOrigin.ARTIST:
+            if track.video_id:
+                self.state.artist_history.add(track.video_id)
+                self._recommendation_decision = None
 
     async def _finish_track(self, track: Track, result: str) -> None:
         async with self.lock:
@@ -1192,7 +1730,7 @@ class MusicPlayer:
                     self.explicit_queue.append(track)
             else:
                 self._last_finished = None
-            if result == "erro" and track.origin is TrackOrigin.AUTOMATIC:
+            if result == "erro" and track.origin in {TrackOrigin.AUTOMATIC, TrackOrigin.ARTIST}:
                 self._recommendation_failure_version = self.state.playback_version
             self._skipping = False
             self._wakeup.set()
@@ -1209,6 +1747,19 @@ class MusicPlayer:
             await self.destroy("Fila vazia ha um tempo, sai do canal. Ate mais!")
             return False
 
+    async def _decision_still_valid(self, decision: RecommendationDecision | ArtistDecision) -> bool:
+        async with self.lock:
+            return self._decision_valid_locked(decision)
+
+    async def _artist_decision_stalled(self, decision: ArtistDecision) -> bool:
+        """Decisão ainda válida e nenhuma busca no slot: reselecionar repetiria a decisão."""
+        async with self.lock:
+            return (
+                self._decision_valid_locked(decision)
+                and self.recommendation_task is None
+                and self._pending_automatic is None
+            )
+
     async def _should_retry_live(self, track: Track, result: str) -> bool:
         async with self.lock:
             return (
@@ -1222,14 +1773,24 @@ class MusicPlayer:
         while True:
             action, payload = await self.select_next_action()
             if action == "recommendation":
-                await self.maybe_request_recommendation(payload if isinstance(payload, RecommendationDecision) else None)
+                requested = await self.maybe_request_recommendation(
+                    payload if isinstance(payload, (RecommendationDecision, ArtistDecision)) else None
+                )
+                # Sem busca iniciada para uma decisão que continua válida e sem outra
+                # busca no slot, selecionar de novo devolveria a mesma decisão: aguarda
+                # um wakeup em vez de girar. Se outra busca já ocupa o slot (ex.: iniciada
+                # pelo botão de Autoplay), reselecionar devolve "waiting" ou o resultado
+                # pendente, sem perder o wakeup do fim dessa busca.
+                if not requested and isinstance(payload, ArtistDecision) and await self._artist_decision_stalled(payload):
+                    if not await self._wait_for_wakeup():
+                        return
                 continue
             if action in {"idle", "waiting", "playing"}:
                 if not await self._wait_for_wakeup():
                     return
                 continue
 
-            decision: RecommendationDecision | None = None
+            decision: RecommendationDecision | ArtistDecision | None = None
             if action == "automatic":
                 decision, track = payload  # type: ignore[misc]
             else:
@@ -1263,7 +1824,7 @@ class MusicPlayer:
             await self._finish_track(track, result)
 
     async def _play_track(
-        self, track: Track, anunciar: bool, decision: RecommendationDecision | None = None
+        self, track: Track, anunciar: bool, decision: RecommendationDecision | ArtistDecision | None = None
     ) -> str:
         """Resolve um stream fora do lock e valida a transição antes de ``voice.play``."""
         try:
@@ -1379,6 +1940,8 @@ class MusicPlayer:
         embed.add_field(name="Duracao", value=fmt_track_duration(track))
         embed.add_field(name="Origem", value=fmt_track_origin(track), inline=False)
         embed.add_field(name="Autoplay", value=fmt_autoplay(self.state.autoplay_enabled))
+        if self.state.artist_mode_enabled and self.state.artist_name:
+            embed.add_field(name="Modo artista", value=self.state.artist_name)
         self._now_view = PlayerControls(self)
         try:
             self._now_msg = await self.text_channel.send(embed=embed, view=self._now_view)
@@ -1394,6 +1957,9 @@ class MusicPlayer:
             self._last_finished = None
             self.state.recommendation_source = None
             self.state.automatic_history.clear()
+            # Sair do canal desliga o Modo Artista; artist_name fica como Last_Artist_Name.
+            self.state.artist_mode_enabled = False
+            self.state.artist_history.clear()
             self.state.playback_version += 1
             self._recommendation_failure_version = None
             self._invalidate_recommendation_locked()
@@ -1475,14 +2041,23 @@ class Music(commands.Cog):
             source_payload = snapshot["recommendation_source"]
             source = None if source_payload is None else YouTubeSource(**source_payload)
             restored_current: tuple[RecommendationDecision | None, Track] | None = None
+            artist_fields = {
+                "artist_mode_enabled": snapshot["artist_mode_enabled"],
+                "artist_name": snapshot["artist_name"],
+                "artist_history": set(snapshot["artist_history"]),
+            }
 
             if source is None:
-                # Sem contexto YouTube não há automática recuperável. Reaproveitamos
-                # somente pedidos explícitos e deixamos o player aplicar a inatividade
-                # normal caso não reste trabalho.
-                restored_state = PlaybackState()
+                # Sem contexto YouTube não há automática do Autoplay recuperável.
+                # Reaproveitamos pedidos explícitos e faixas do Modo Artista (que não
+                # dependem de recommendation_source) e deixamos o player aplicar a
+                # inatividade normal caso não reste trabalho.
+                restored_state = PlaybackState(**artist_fields)
                 if current is not None and current.origin is TrackOrigin.EXPLICIT:
                     queued_tracks.insert(0, current)
+                elif current is not None and current.origin is TrackOrigin.ARTIST:
+                    # Faixas do artista nunca entram na fila explícita (Req. 8.6).
+                    restored_current = (None, current)
             else:
                 restored_state = PlaybackState(
                     autoplay_enabled=snapshot["autoplay_enabled"],
@@ -1490,6 +2065,7 @@ class Music(commands.Cog):
                     automatic_history=set(snapshot["automatic_history"]),
                     loop_mode=snapshot["loop_mode"],
                     volume=snapshot["volume"],
+                    **artist_fields,
                 )
                 if current is not None:
                     if current.origin is TrackOrigin.EXPLICIT:
@@ -1652,6 +2228,46 @@ class Music(commands.Cog):
     async def playnext(self, interaction: discord.Interaction, busca: str):
         await self._handle_play(interaction, busca, proxima=True)
 
+    @app_commands.command(name="artista", description="Toca so musicas de um artista quando a fila acabar; sem nome, desliga o modo")
+    @app_commands.describe(nome="Nome do artista (deixe vazio para desligar)")
+    async def artista(self, interaction: discord.Interaction, nome: str | None = None):
+        if interaction.guild is None:
+            return await interaction.response.send_message("Use este comando dentro do servidor.", ephemeral=True)
+
+        stripped = (nome or "").strip()
+        if not stripped:
+            player = self.players.get(interaction.guild.id)
+            if player is None or not await player.deactivate_artist_mode():
+                return await interaction.response.send_message("O modo artista ja esta desligado.", ephemeral=True)
+            return await interaction.response.send_message(
+                f"Modo artista desligado. Autoplay: {fmt_autoplay(player.state.autoplay_enabled)}."
+            )
+
+        name = validate_artist_name(nome)
+        if name is None:
+            return await interaction.response.send_message(
+                f"O nome do artista pode ter no maximo {ARTIST_NAME_MAX} caracteres.", ephemeral=True
+            )
+
+        voice = getattr(interaction.user, "voice", None)
+        if voice is None or voice.channel is None:
+            return await interaction.response.send_message("Entre em um canal de voz primeiro.", ephemeral=True)
+
+        await interaction.response.defer()
+
+        vc = interaction.guild.voice_client
+        if vc is None:
+            await voice.channel.connect(self_deaf=True)
+        elif vc.channel != voice.channel:
+            await vc.move_to(voice.channel)
+
+        player = self._player_for(interaction)
+        player.text_channel = interaction.channel
+        await player.activate_artist_mode(name)
+        await interaction.followup.send(
+            f"Modo artista ligado: **{name}**. Quando a fila acabar, so toco musicas desse artista."
+        )
+
     @app_commands.command(name="pause", description="Pausa a musica atual")
     async def pause(self, interaction: discord.Interaction):
         player, vc = await self._require_player(interaction)
@@ -1698,6 +2314,9 @@ class Music(commands.Cog):
         if not player:
             return
         linhas = [f"Autoplay: {fmt_autoplay(player.state.autoplay_enabled)}"]
+        if player.state.artist_mode_enabled and player.state.artist_name:
+            # Só com o modo ativo, para manter /queue igual ao de antes (Req. 9.3).
+            linhas.append(f"Modo artista: {fmt_artist_mode(player.state)}")
         if player.current:
             current = player.current
             linhas.append(
@@ -1796,6 +2415,8 @@ class Music(commands.Cog):
         embed.add_field(name="Duracao", value=fmt_track_duration(track))
         embed.add_field(name="Origem", value=fmt_track_origin(track), inline=False)
         embed.add_field(name="Autoplay", value=fmt_autoplay(player.state.autoplay_enabled))
+        if player.state.artist_mode_enabled and player.state.artist_name:
+            embed.add_field(name="Modo artista", value=player.state.artist_name)
         embed.add_field(name="Volume", value=f"{int(player.volume * 100)}%")
         if player.loop_mode != "off":
             embed.set_footer(text=f"Repeticao: {player.loop_mode}")

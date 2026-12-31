@@ -5,3 +5,4 @@ __pycache__/
 queue_state.json
 bot.log*
 .kiro/
+.hypothesis
