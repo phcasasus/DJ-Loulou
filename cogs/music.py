@@ -17,7 +17,7 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Callable, Literal
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import aiohttp
 import discord
@@ -515,6 +515,9 @@ YTDL_ARTIST_OPTS = {
     "playlistend": ARTIST_SEARCH_LIMIT,
     "socket_timeout": RECOMMENDATION_TIMEOUT,
 }
+ARTIST_VERIFY_LIMIT = 4  # máximo de extrações completas por busca do Modo Artista
+# Extração completa de um único vídeo, para confirmar artista, duração e live.
+YTDL_ARTIST_VERIFY_OPTS = {**YTDL_PLAY_OPTS, "socket_timeout": RECOMMENDATION_TIMEOUT}
 
 
 @dataclass(frozen=True)
@@ -941,18 +944,22 @@ def fmt_artist_button_label(enabled: bool, name: str | None) -> str:
 
 ARTIST_MATCH_FIELDS = ("artist", "artists", "creator", "channel", "uploader", "title")
 ARTIST_REJECTED_LIVE_STATUS = frozenset({"is_live", "is_upcoming", "post_live"})
+# Na verificação só os metadados musicais provam o artista; canal e título não contam.
+ARTIST_VERIFY_FIELDS = ("artists", "artist", "creators")
 
 
-def artist_candidate_matches(entry: dict, normalized_artist: str) -> bool:
-    """True se o nome normalizado estiver contido em artist, artists, creator,
-    channel, uploader ou title normalizados.
+def artist_candidate_matches(
+    entry: dict, normalized_artist: str, fields: tuple[str, ...] = ARTIST_MATCH_FIELDS
+) -> bool:
+    """True se o nome normalizado estiver contido em algum dos ``fields``
+    normalizados (por padrão artist, artists, creator, channel, uploader e title).
 
-    ``artists`` pode ser uma string ou uma lista de strings; valores de outros
+    Cada campo pode ser uma string ou uma lista de strings; valores de outros
     tipos são ignorados. Um nome normalizado vazio nunca casa.
     """
     if not isinstance(entry, dict) or not isinstance(normalized_artist, str) or not normalized_artist:
         return False
-    for key in ARTIST_MATCH_FIELDS:
+    for key in fields:
         value = entry.get(key)
         values = value if isinstance(value, (list, tuple)) else (value,)
         for item in values:
@@ -1019,6 +1026,159 @@ def qualified_artist_track(entry: dict, artist_name: str) -> Track | None:
     )
 
 
+def _artist_entry_is_live(entry: dict) -> bool:
+    """True se a entrada se declara live, agendada ou gravação de live."""
+    return bool(entry.get("is_live")) or entry.get("live_status") in ARTIST_REJECTED_LIVE_STATUS
+
+
+def music_song_candidate(entry: dict, artist_name: str) -> Track | None:
+    """Qualificação preliminar de um Music_Song_Result (busca flat do YouTube Music).
+
+    Exige ``artist_name`` validado, ID de vídeo válido e título não vazio. Rejeita
+    a entrada só quando ela informa live (is_live/live_status) ou uma duração fora
+    de 0..600 s. Não exige duração nem o nome do artista: o flat da seção de
+    músicas só traz ID e título, e o artista é confirmado depois por
+    ``verified_artist_track``. Devolve uma Song_Candidate com URL canônica
+    https://www.youtube.com/watch?v=<id>, origem ARTIST e sem solicitante.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if not isinstance(artist_name, str) or validate_artist_name(artist_name) != artist_name:
+        return None
+    value = entry.get("id") or entry.get("video_id")
+    video_id = value.strip() if isinstance(value, str) else ""
+    if not TrackResolver._YOUTUBE_ID_RE.fullmatch(video_id):
+        return None
+    if _artist_entry_is_live(entry):
+        return None
+    raw_duration = entry.get("duration")
+    duration = None
+    if raw_duration is not None:
+        duration = _artist_entry_duration(raw_duration)
+        if duration is None:
+            return None
+    title = entry.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    return Track(
+        url=f"https://www.youtube.com/watch?v={video_id}",
+        title=title.strip(),
+        duration=duration,
+        requested_by_id=None,
+        requested_by_name=None,
+        origin=TrackOrigin.ARTIST,
+        provider="youtube",
+        video_id=video_id,
+        is_live=False,
+        artist_query=artist_name,
+    )
+
+
+def verified_artist_track(candidate: Track, info: dict, artist_name: str) -> Track | None:
+    """Confirma uma Song_Candidate com a extração completa do vídeo.
+
+    Devolve uma nova Verified_Artist_Track quando ``info`` é um dict, o ID da info
+    (quando presente) é o da candidata, ``artists``, ``artist`` ou ``creators``
+    normalizados contêm o nome normalizado, a faixa não é live e a duração é
+    conhecida de 0 a 600 s. Canal e título nunca bastam. O título vem da info
+    (ou da candidata, se vazio) e a URL continua a canônica da candidata; a
+    candidata não é alterada.
+    """
+    if not isinstance(candidate, Track) or not isinstance(info, dict):
+        return None
+    if not isinstance(artist_name, str) or validate_artist_name(artist_name) != artist_name:
+        return None
+    if candidate.video_id is None or candidate.url != f"https://www.youtube.com/watch?v={candidate.video_id}":
+        return None
+    info_id = info.get("id")
+    if info_id is not None and (not isinstance(info_id, str) or info_id.strip() != candidate.video_id):
+        return None
+    if not artist_candidate_matches(info, normalize_name(artist_name), ARTIST_VERIFY_FIELDS):
+        return None
+    if _artist_entry_is_live(info):
+        return None
+    duration = _artist_entry_duration(info.get("duration"))
+    if duration is None:
+        return None
+    title = info.get("title")
+    title = title.strip() if isinstance(title, str) else ""
+    return Track(
+        url=candidate.url,
+        title=title or candidate.title,
+        duration=duration,
+        requested_by_id=None,
+        requested_by_name=None,
+        origin=TrackOrigin.ARTIST,
+        provider="youtube",
+        video_id=candidate.video_id,
+        is_live=False,
+        artist_query=artist_name,
+    )
+
+
+def _draw_all(tracks: list[Track], rng: random.Random, limit: int | None = None) -> list[Track]:
+    """Sorteia sem reposição com ``rng.choice``, até ``limit`` itens (todos se None).
+
+    A lista é copiada; o primeiro sorteio usa a ordem original, e cada escolhida
+    é removida pela identidade, não pela igualdade da dataclass.
+    """
+    pool = list(tracks)
+    out: list[Track] = []
+    while pool and (limit is None or len(out) < limit):
+        pick = rng.choice(pool)
+        del pool[next(i for i, t in enumerate(pool) if t is pick)]
+        out.append(pick)
+    return out
+
+
+def rank_artist_candidates(
+    entries: list[dict],
+    artist_name: str,
+    history: frozenset[str],
+    current_id: str | None,
+    rng: random.Random,
+    played_songs: frozenset[str] = frozenset(),
+    qualify=qualified_artist_track,
+    limit: int | None = None,
+) -> tuple[list[Track], bool]:
+    """Devolve (ranking, history_reset).
+
+    - qualified = ``qualify(entry, artist_name)`` não nulo, sem duplicar ID, ID != current_id
+    - available = qualified sem IDs do histórico
+    - fresh = available cuja Song_Key é None ou não está em played_songs
+    - rest = available sem os de fresh, na ordem original
+    - available não vazio → (sorteio de fresh + sorteio de rest, False)
+    - caso contrário → (sorteio de qualified, bool(qualified))   # reset do histórico
+
+    Cada grupo é sorteado sem reposição com ``rng.choice``, então o primeiro
+    elemento é o mesmo que a seleção de uma faixa só devolve com a mesma semente.
+    ``limit`` para o sorteio depois de ``limit`` itens (None = todos).
+    """
+    qualified: list[Track] = []
+    seen: set[str] = set()
+    for entry in entries or ():
+        track = qualify(entry, artist_name)
+        if track is None or track.video_id in seen or track.video_id == current_id:
+            continue
+        seen.add(track.video_id)
+        qualified.append(track)
+    available = [track for track in qualified if track.video_id not in history]
+    fresh = [
+        track
+        for track in available
+        if (key := song_key(track.title, artist_name)) is None or key not in played_songs
+    ]
+    if available:
+        fresh_ids = {id(track) for track in fresh}
+        rest = [track for track in available if id(track) not in fresh_ids]
+        ranking = _draw_all(fresh, rng, limit)
+        remaining = None if limit is None else limit - len(ranking)
+        if remaining is None or remaining > 0:
+            ranking += _draw_all(rest, rng, remaining)
+        return ranking, False
+    return _draw_all(qualified, rng, limit), bool(qualified)
+
+
 def select_artist_candidate(
     entries: list[dict],
     artist_name: str,
@@ -1027,42 +1187,22 @@ def select_artist_candidate(
     rng: random.Random,
     played_songs: frozenset[str] = frozenset(),
 ) -> tuple[Track | None, bool]:
-    """Devolve (faixa, history_reset).
+    """Devolve (faixa, history_reset): o primeiro elemento de ``rank_artist_candidates``.
 
-    - qualified = candidatas qualificadas, sem duplicar ID, com ID != current_id
-    - available = qualified sem IDs do histórico
-    - fresh = available cuja Song_Key é None ou não está em played_songs
-    - fresh não vazio → (rng.choice(fresh), False)
-    - available não vazio → (rng.choice(available), False)   # outra versão, sem reset
-    - qualified não vazio → (rng.choice(qualified), True)   # Req. 4.6
-    - caso contrário → (None, False)
+    Sorteia só um item (``limit=1``), então consome o ``rng`` como antes:
+    ``rng.choice(fresh)``, senão ``rng.choice(available)``, senão
+    ``rng.choice(qualified)`` com reset; sem candidatas, (None, False).
     """
-    qualified: list[Track] = []
-    seen: set[str] = set()
-    for entry in entries or ():
-        track = qualified_artist_track(entry, artist_name)
-        if track is None or track.video_id in seen or track.video_id == current_id:
-            continue
-        seen.add(track.video_id)
-        qualified.append(track)
-    available = [track for track in qualified if track.video_id not in history]
-    # Com played_songs vazio, fresh == available e o sorteio é idêntico ao anterior.
-    fresh = [
-        track
-        for track in available
-        if (key := song_key(track.title, artist_name)) is None or key not in played_songs
-    ]
-    if fresh:
-        return rng.choice(fresh), False
-    if available:
-        return rng.choice(available), False
-    if qualified:
-        return rng.choice(qualified), True
-    return None, False
+    ranking, reset = rank_artist_candidates(
+        entries, artist_name, history, current_id, rng, played_songs, limit=1
+    )
+    if not ranking:
+        return None, False
+    return ranking[0], reset
 
 
 class ArtistProvider:
-    """Busca faixas de um artista no YouTube e escolhe uma candidata qualificada."""
+    """Busca músicas de um artista no YouTube Music e devolve uma faixa verificada."""
 
     def __init__(
         self,
@@ -1078,9 +1218,10 @@ class ArtistProvider:
         self.search_limit = max(1, search_limit)
 
     def _query_for(self, artist_name: str) -> str:
-        # O prefixo ``ytsearchN:`` faz o yt-dlp tratar o nome como texto de busca,
-        # mesmo que ele pareça uma URL.
-        return f"ytsearch{self.search_limit}:{artist_name}"
+        # Seção de músicas do YouTube Music. ``quote_plus`` codifica o nome inteiro
+        # no parâmetro ``q``, então um nome que parece URL continua sendo texto de
+        # busca. O limite de resultados vai em ``playlistend`` (_options).
+        return f"https://music.youtube.com/search?q={quote_plus(artist_name)}#songs"
 
     def _options(self) -> dict:
         return {**YTDL_ARTIST_OPTS, "playlistend": self.search_limit}
@@ -1097,11 +1238,58 @@ class ArtistProvider:
         *,
         played_songs: frozenset[str] = frozenset(),
     ) -> ArtistResult | NoQualifiedRecommendation | RecommendationFailure:
-        """Busca em thread e devolve uma faixa qualificada do artista."""
+        """Busca na seção de músicas do YouTube Music e devolve uma faixa verificada.
+
+        A busca flat traz só ID e título; os candidatos são ordenados pela
+        preferência atual e verificados, um por vez e no máximo
+        ``ARTIST_VERIFY_LIMIT``, pela extração completa. Busca e verificações
+        ficam dentro de um único ``asyncio.timeout(self.timeout)``.
+        """
         query = self._query_for(artist_name)
         try:
             async with asyncio.timeout(self.timeout):
                 info = await asyncio.to_thread(self._extractor, self._options(), query)
+                entries = self._entries(info)[: self.search_limit]
+                # ``limit`` só interrompe os sorteios sequenciais: os primeiros
+                # ARTIST_VERIFY_LIMIT itens são os mesmos do ranking completo com a
+                # mesma semente, sem consumir o rng com candidatos que não serão
+                # verificados.
+                ranking, history_reset = rank_artist_candidates(
+                    entries,
+                    artist_name,
+                    history,
+                    current_id,
+                    self._rng,
+                    played_songs,
+                    qualify=music_song_candidate,
+                    limit=ARTIST_VERIFY_LIMIT,
+                )
+                if not ranking:
+                    return NoQualifiedRecommendation()
+                answered = False
+                for candidate in ranking[:ARTIST_VERIFY_LIMIT]:
+                    try:
+                        full = await asyncio.to_thread(
+                            self._extractor, YTDL_ARTIST_VERIFY_OPTS, candidate.url
+                        )
+                    except Exception as exc:
+                        # Só o tipo: a mensagem do yt-dlp pode conter URLs com token.
+                        log.info(
+                            "Falha ao verificar faixa do artista %r: %s",
+                            artist_name,
+                            type(exc).__name__,
+                        )
+                        continue
+                    answered = True
+                    track = verified_artist_track(candidate, full, artist_name)
+                    if track is not None:
+                        return ArtistResult(track, history_reset)
+                if answered:
+                    return NoQualifiedRecommendation()
+                log.warning(
+                    "Todas as verificações de faixas do artista %r falharam", artist_name
+                )
+                return RecommendationFailure("extractor_error")
         except TimeoutError:
             log.warning("Tempo esgotado ao buscar músicas do artista %r", artist_name)
             return RecommendationFailure("timeout")
@@ -1110,14 +1298,6 @@ class ArtistProvider:
                 "Falha ao buscar músicas do artista %r: %s", artist_name, type(exc).__name__
             )
             return RecommendationFailure("extractor_error")
-
-        entries = self._entries(info)[: self.search_limit]
-        track, history_reset = select_artist_candidate(
-            entries, artist_name, history, current_id, self._rng, played_songs
-        )
-        if track is None:
-            return NoQualifiedRecommendation()
-        return ArtistResult(track, history_reset)
 
 
 class WatchedAudio(discord.PCMVolumeTransformer):

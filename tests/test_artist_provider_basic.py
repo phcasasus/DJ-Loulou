@@ -15,18 +15,36 @@ from cogs.music import (
     RecommendationFailure,
     TrackOrigin,
     YTDL_ARTIST_OPTS,
+    YTDL_ARTIST_VERIFY_OPTS,
 )
+
+WATCH_PREFIX = "https://www.youtube.com/watch?v="
 
 
 class RecordedExtractor:
-    """Dublê de yt-dlp que devolve uma resposta gravada e registra a consulta."""
+    """Dublê de yt-dlp que registra as consultas.
 
-    def __init__(self, response: object) -> None:
+    Responde à busca com a resposta gravada e à verificação (``watch?v=<id>``)
+    com uma info completa: ``artists`` vem de ``artists_by_id`` (padrão
+    ``["Djavan"]``).
+    """
+
+    def __init__(self, response: object, artists_by_id: dict[str, list[str]] | None = None) -> None:
         self.response = response
+        self.artists_by_id = artists_by_id or {}
         self.calls: list[tuple[dict, str]] = []
 
     def __call__(self, options: dict, query: str) -> object:
         self.calls.append((options, query))
+        if query.startswith(WATCH_PREFIX):
+            video_id = query.removeprefix(WATCH_PREFIX)
+            return {
+                "id": video_id,
+                "title": f"Faixa {video_id}",
+                "artists": self.artists_by_id.get(video_id, ["Djavan"]),
+                "duration": 240,
+                "live_status": "not_live",
+            }
         return self.response
 
 
@@ -41,20 +59,23 @@ def _entry(video_id: str, title: str, channel: str = "Djavan", duration: float =
 
 
 def test_query_and_options_use_search_limit():
-    """Validates: Requirements 4.1"""
+    """Validates: Requirements 2.1, 3.5 (artist-music-only)"""
     default = ArtistProvider()
-    assert default._query_for("Djavan") == "ytsearch25:Djavan"
+    assert default._query_for("Djavan") == "https://music.youtube.com/search?q=Djavan#songs"
     assert default._options() == YTDL_ARTIST_OPTS
     assert default._options()["playlistend"] == 25
 
     custom = ArtistProvider(search_limit=5)
-    assert custom._query_for("http://exemplo") == "ytsearch5:http://exemplo"
+    assert (
+        custom._query_for("http://exemplo")
+        == "https://music.youtube.com/search?q=http%3A%2F%2Fexemplo#songs"
+    )
     assert custom._options() == {**YTDL_ARTIST_OPTS, "playlistend": 5}
     assert YTDL_ARTIST_OPTS["playlistend"] == 25
 
 
 async def test_fetch_returns_qualified_track_excluding_history_and_current():
-    """Validates: Requirements 4.1"""
+    """Validates: Requirements 2.1, 2.2, 2.3, 3.4 (artist-music-only)"""
     extractor = RecordedExtractor(
         {
             "entries": [
@@ -64,7 +85,8 @@ async def test_fetch_returns_qualified_track_excluding_history_and_current():
                 _entry("longa", "Djavan - Álbum completo", duration=3600),
                 _entry("valida", "Djavan - Oceano"),
             ]
-        }
+        },
+        artists_by_id={"outro": ["Outro"]},
     )
     provider = ArtistProvider(extractor=extractor, rng=random.Random(0))
 
@@ -76,11 +98,19 @@ async def test_fetch_returns_qualified_track_excluding_history_and_current():
     assert result.track.url == "https://www.youtube.com/watch?v=valida"
     assert result.track.origin is TrackOrigin.ARTIST
     assert result.track.artist_query == "Djavan"
-    assert extractor.calls == [({**YTDL_ARTIST_OPTS}, "ytsearch25:Djavan")]
+    assert result.track.requested_by_id is None
+
+    search, *verifications = extractor.calls
+    assert search == ({**YTDL_ARTIST_OPTS}, "https://music.youtube.com/search?q=Djavan#songs")
+    assert 1 <= len(verifications) <= 2
+    assert all(options == YTDL_ARTIST_VERIFY_OPTS for options, _ in verifications)
+    verified_queries = [query for _, query in verifications]
+    assert verified_queries[-1] == f"{WATCH_PREFIX}valida"
+    assert set(verified_queries) <= {f"{WATCH_PREFIX}outro", f"{WATCH_PREFIX}valida"}
 
 
 async def test_fetch_resets_history_when_all_qualified_are_in_history():
-    """Validates: Requirements 4.1"""
+    """Validates: Requirements 3.2 (artist-music-only)"""
     extractor = RecordedExtractor({"entries": [_entry("a", "Djavan - A")]})
     provider = ArtistProvider(extractor=extractor, rng=random.Random(0))
 
@@ -92,7 +122,7 @@ async def test_fetch_resets_history_when_all_qualified_are_in_history():
 
 
 async def test_fetch_times_out_with_slow_extractor():
-    """Validates: Requirements 6.2"""
+    """Validates: Requirements 2.5 (artist-music-only)"""
     release = threading.Event()
 
     def slow_extractor(options: dict, query: str) -> dict:
@@ -109,7 +139,7 @@ async def test_fetch_times_out_with_slow_extractor():
 
 
 async def test_fetch_maps_extractor_error_and_logs_only_type(caplog):
-    """Validates: Requirements 6.3"""
+    """Validates: Requirements 3.3 (artist-music-only)"""
 
     def failing_extractor(options: dict, query: str) -> dict:
         raise RuntimeError("segredo https://stream.example.test/token")
@@ -125,9 +155,10 @@ async def test_fetch_maps_extractor_error_and_logs_only_type(caplog):
 
 
 async def test_fetch_without_candidates_returns_no_qualified():
-    """Validates: Requirements 6.1"""
+    """Validates: Requirements 2.4 (artist-music-only)"""
     extractor = RecordedExtractor(
-        {"entries": [_entry("outro", "Outra banda", channel="Outro"), "lixo"]}
+        {"entries": [_entry("outro", "Outra banda", channel="Outro"), "lixo"]},
+        artists_by_id={"outro": ["Outro"]},
     )
     provider = ArtistProvider(extractor=extractor)
 
